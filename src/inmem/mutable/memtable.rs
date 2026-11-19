@@ -4,7 +4,7 @@ use std::{
     ops::Bound,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
     vec,
@@ -119,6 +119,9 @@ pub(crate) struct DynMemInner {
     /// Atomic cursor for reserving the next available delete slot.
     delete_cursor: AtomicUsize,
     metrics: MutableMemTableMetrics,
+    min_commit_ts: AtomicU64,
+    max_commit_ts: AtomicU64,
+    has_commit_ts: AtomicBool,
 }
 
 impl DynMemInner {
@@ -134,7 +137,24 @@ impl DynMemInner {
             delete_slots: delete_slots.into_boxed_slice(),
             delete_cursor: AtomicUsize::new(0),
             metrics: MutableMemTableMetrics::new(32),
+            min_commit_ts: AtomicU64::new(u64::MAX),
+            max_commit_ts: AtomicU64::new(0),
+            has_commit_ts: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn record_commit_ts(&self, ts: Timestamp) {
+        let raw = ts.get();
+        self.min_commit_ts.fetch_min(raw, Ordering::AcqRel);
+        self.max_commit_ts.fetch_max(raw, Ordering::AcqRel);
+        self.has_commit_ts.store(true, Ordering::Release);
+    }
+
+    fn reset_commit_ts_bounds(&self) {
+        self.has_commit_ts.store(false, Ordering::Release);
+        self.min_commit_ts.store(u64::MAX, Ordering::Release);
+        self.max_commit_ts.store(0, Ordering::Release);
     }
 
     /// Attempt to insert a batch. Returns `Err(())` if capacity exhausted.
@@ -181,6 +201,7 @@ impl DynMemInner {
             self.metrics.record_write(has_existing, key_size);
 
             let commit_ts = Timestamp::new(commit_ts_column.value(row_idx));
+            self.record_commit_ts(commit_ts);
             let composite = KeyTsOwned::new(key_owned.clone(), commit_ts);
             self.index.insert(
                 composite,
@@ -280,6 +301,7 @@ impl DynMemInner {
             self.metrics.record_write(has_existing, key_size);
 
             let commit_ts = Timestamp::new(commit_array.value(row_idx));
+            self.record_commit_ts(commit_ts);
             let composite = KeyTsOwned::new(key_owned.clone(), commit_ts);
             self.index.insert(
                 composite,
@@ -375,6 +397,7 @@ impl DynMemInner {
         self.delete_cursor.store(0, Ordering::SeqCst);
 
         self.metrics.reset_counters();
+        self.reset_commit_ts_bounds();
 
         let batch = if slices.is_empty() {
             RecordBatch::new_empty(schema.clone())
@@ -540,19 +563,11 @@ impl DynMemInner {
     }
 
     pub(crate) fn commit_ts_bounds(&self) -> Option<(Timestamp, Timestamp)> {
-        let mut iter = self.index.iter();
-        let first = iter.next()?;
-        let mut min_ts = first.key().timestamp();
-        let mut max_ts = min_ts;
-        for entry in iter {
-            let ts = entry.key().timestamp();
-            if ts < min_ts {
-                min_ts = ts;
-            }
-            if ts > max_ts {
-                max_ts = ts;
-            }
+        if !self.has_commit_ts.load(Ordering::Acquire) {
+            return None;
         }
+        let min_ts = Timestamp::new(self.min_commit_ts.load(Ordering::Acquire));
+        let max_ts = Timestamp::new(self.max_commit_ts.load(Ordering::Acquire));
         Some((min_ts, max_ts))
     }
 
@@ -1293,5 +1308,98 @@ mod tests {
             .filter_map(|e| e.into_row())
             .collect();
         assert_eq!(results2.len(), 1);
+    }
+
+    #[test]
+    fn commit_ts_bounds_tracks_inserts_deletes_and_seal_in_o1() {
+        let schema = std::sync::Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        let m = make_test_mem(schema.clone());
+        assert_eq!(m.commit_ts_bounds(), None);
+
+        let batch1 = build_batch(
+            schema.clone(),
+            vec![DynRow(vec![
+                Some(DynCell::Str("a".into())),
+                Some(DynCell::I32(1)),
+            ])],
+        )
+        .expect("batch1");
+        m.insert_batch(batch1, Timestamp::new(50)).expect("insert1");
+        assert_eq!(
+            m.commit_ts_bounds(),
+            Some((Timestamp::new(50), Timestamp::new(50)))
+        );
+
+        let batch2 = build_batch(
+            schema.clone(),
+            vec![DynRow(vec![
+                Some(DynCell::Str("b".into())),
+                Some(DynCell::I32(2)),
+            ])],
+        )
+        .expect("batch2");
+        m.insert_batch(batch2, Timestamp::new(20)).expect("insert2");
+        assert_eq!(
+            m.commit_ts_bounds(),
+            Some((Timestamp::new(20), Timestamp::new(50)))
+        );
+
+        let del_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new(MVCC_COMMIT_COL, DataType::UInt64, false),
+        ]));
+        let del_batch = RecordBatch::try_new(
+            del_schema,
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec!["a"])),
+                Arc::new(UInt64Array::from(vec![90_u64])),
+            ],
+        )
+        .expect("del batch");
+        m.insert_delete_batch(del_batch).expect("insert delete");
+        assert_eq!(
+            m.commit_ts_bounds(),
+            Some((Timestamp::new(20), Timestamp::new(90)))
+        );
+
+        let immutable = m
+            .seal_now()
+            .expect("seal_now ok")
+            .expect("sealed segment exists");
+        assert_eq!(
+            immutable.commit_ts_bounds(),
+            Some((Timestamp::new(20), Timestamp::new(90)))
+        );
+        assert_eq!(m.commit_ts_bounds(), None);
+
+        // Delete-only segment preserves delete commit_ts bounds in ImmutableMemTable.
+        let del_only_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new(MVCC_COMMIT_COL, DataType::UInt64, false),
+        ]));
+        let del_only_batch = RecordBatch::try_new(
+            del_only_schema,
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec!["c"])),
+                Arc::new(UInt64Array::from(vec![123_u64])),
+            ],
+        )
+        .expect("del only");
+        m.insert_delete_batch(del_only_batch).expect("del only");
+        assert_eq!(
+            m.commit_ts_bounds(),
+            Some((Timestamp::new(123), Timestamp::new(123)))
+        );
+        let del_immutable = m
+            .seal_now()
+            .expect("seal del only")
+            .expect("del immutable exists");
+        assert_eq!(
+            del_immutable.commit_ts_bounds(),
+            Some((Timestamp::new(123), Timestamp::new(123)))
+        );
     }
 }

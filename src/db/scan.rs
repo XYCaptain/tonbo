@@ -36,7 +36,7 @@ use crate::{
     mutation::DynMutation,
     mvcc::{MVCC_COMMIT_COL, Timestamp},
     ondisk::{
-        bloom::{BatchedAsyncReader, BloomFilterCache, SstBloomFilterProvider},
+        bloom::{BloomFilterCache, SstBloomFilterProvider},
         metadata::ParquetMetadataCache,
         scan::{DeleteStreamWithExtractor, SstableScan, UnpinExec},
         sstable::{
@@ -408,15 +408,11 @@ where
     } else {
         Expr::and(vec![sanitized_predicate, commit_predicate])
     };
-    let bloom_file = ctx.fs.open(data_path).await.map_err(SsTableError::Fs)?;
-    let size = bloom_file.size().await.map_err(SsTableError::Fs)?;
-    let reader = BatchedAsyncReader::new(bloom_file, size, ctx.executor.clone())
-        .await
-        .map_err(SsTableError::Fs)?;
     let mut provider = SstBloomFilterProvider::new(
+        Arc::clone(&ctx.fs),
         data_path.clone(),
         Arc::clone(&metadata),
-        reader,
+        ctx.executor.clone(),
         Arc::clone(&ctx.bloom_cache),
     );
     let prune_result =
